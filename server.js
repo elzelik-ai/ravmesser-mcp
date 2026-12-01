@@ -30,13 +30,45 @@ function redact(text) {
   return out;
 }
 
-async function cardcom(endpoint, body = {}, { withPassword = false } = {}) {
-  if (!TERMINAL || !API_NAME) throw new Error("CARDCOM_TERMINAL / CARDCOM_API_NAME are not configured on the server.");
-  const payload = { TerminalNumber: Number(TERMINAL), ApiName: API_NAME, ...body };
-  if (withPassword) {
-    if (!API_PASSWORD) throw new Error("CARDCOM_API_PASSWORD is not configured on the server.");
-    payload.ApiPassword = API_PASSWORD;
+// Public URL of this service (Render sets RENDER_EXTERNAL_URL automatically).
+const PUBLIC_URL = (process.env.PUBLIC_URL || process.env.RENDER_EXTERNAL_URL || "").replace(/\/$/, "");
+
+// CardCom v11 uses different credential field names per endpoint (checked against the official swagger):
+//   "lp"       -> TerminalNumber + ApiName                         (LowProfile/*)
+//   "password" -> ApiName + ApiPassword                            (Transactions/ListTransactions, Refund, Documents/*)
+//   "user"     -> TerminalNumber + UserName + UserPassword         (Transactions/GetTransactionInfoById)
+//   "all"      -> TerminalNumber + ApiName + ApiPassword           (generic fallback)
+function authFields(auth) {
+  if (!API_NAME) throw new Error("CARDCOM_API_NAME is not configured on the server.");
+  const needTerminal = auth === "lp" || auth === "user" || auth === "all";
+  const needPassword = auth !== "lp";
+  if (needTerminal && !TERMINAL) throw new Error("CARDCOM_TERMINAL is not configured on the server.");
+  if (needPassword && !API_PASSWORD) throw new Error("CARDCOM_API_PASSWORD is not configured on the server.");
+  switch (auth) {
+    case "lp":
+      return { TerminalNumber: Number(TERMINAL), ApiName: API_NAME };
+    case "password":
+      return { ApiName: API_NAME, ApiPassword: API_PASSWORD };
+    case "user":
+      return { TerminalNumber: Number(TERMINAL), UserName: API_NAME, UserPassword: API_PASSWORD };
+    default:
+      return { TerminalNumber: Number(TERMINAL), ApiName: API_NAME, ApiPassword: API_PASSWORD };
   }
+}
+
+// "2026-11-30" or "30/11/2026" -> "30112026" (CardCom DDMMYYYY)
+function toDDMMYYYY(s) {
+  const t = String(s).trim();
+  let m = t.match(/^(\d{4})-(\d{1,2})-(\d{1,2})$/);
+  if (m) return m[3].padStart(2, "0") + m[2].padStart(2, "0") + m[1];
+  m = t.match(/^(\d{1,2})[./-](\d{1,2})[./-](\d{4})$/);
+  if (m) return m[1].padStart(2, "0") + m[2].padStart(2, "0") + m[3];
+  if (/^\d{8}$/.test(t)) return t;
+  throw new Error(`Unrecognized date '${s}'. Use YYYY-MM-DD.`);
+}
+
+async function cardcom(endpoint, body = {}, { auth = "lp" } = {}) {
+  const payload = { ...body, ...authFields(auth) };
   const path = endpoint.replace(/^\/+/, "");
   if (!/^[A-Za-z]+\/[A-Za-z]+$/.test(path)) throw new Error("endpoint must look like 'Controller/Action'.");
   const res = await fetch(`${BASE}/${path}`, {
@@ -79,20 +111,22 @@ function buildServer() {
       extra: z.record(z.any()).optional().describe("Any other LowProfile/Create fields, passed as-is"),
     },
     async (a) => {
+      // WebHookUrl is required by CardCom; fall back to this service's own /webhook endpoint.
+      const webhook = a.webhook_url || (PUBLIC_URL ? `${PUBLIC_URL}/webhook` : a.success_url);
       const body = {
         Amount: a.amount,
         ProductName: a.product_name,
         SuccessRedirectUrl: a.success_url,
         FailedRedirectUrl: a.failed_url,
+        WebHookUrl: webhook,
         Language: a.language,
         ISOCoinId: a.currency_iso,
-        ...(a.webhook_url && { WebHookUrl: a.webhook_url }),
         ...(a.return_value && { ReturnValue: a.return_value }),
-        ...(a.max_payments && { UIDefinition: { MaxNumOfPayments: a.max_payments } }),
+        ...(a.max_payments && { AdvancedDefinition: { MaxNumOfPayments: a.max_payments } }),
         ...(a.document && { Document: a.document }),
         ...(a.extra || {}),
       };
-      return result(await cardcom("LowProfile/Create", body));
+      return result(await cardcom("LowProfile/Create", body, { auth: "lp" }));
     }
   );
 
@@ -100,7 +134,8 @@ function buildServer() {
     "get_payment_page_result",
     "Get the result of a hosted payment page (LowProfile/GetLpResult).",
     { low_profile_id: z.string() },
-    async ({ low_profile_id }) => result(await cardcom("LowProfile/GetLpResult", { LowProfileId: low_profile_id }))
+    async ({ low_profile_id }) =>
+      result(await cardcom("LowProfile/GetLpResult", { LowProfileId: low_profile_id }, { auth: "lp" }))
   );
 
   server.tool(
@@ -110,25 +145,34 @@ function buildServer() {
       from_date: z.string().describe("Start date, e.g. 2026-11-01"),
       to_date: z.string().describe("End date, e.g. 2026-11-30"),
       page: z.number().int().min(1).default(1),
-      page_size: z.number().int().min(1).max(500).default(100),
-      extra: z.record(z.any()).optional(),
+      page_size: z.number().int().min(10).max(2000).default(100),
+      extra: z.record(z.any()).optional().describe("Other ListTransactions fields, e.g. { TranStatus: ... }"),
     },
     async (a) =>
       result(
         await cardcom(
           "Transactions/ListTransactions",
-          { FromDate: a.from_date, ToDate: a.to_date, Page: a.page, PageSize: a.page_size, ...(a.extra || {}) },
-          { withPassword: true }
+          {
+            FromDate: toDDMMYYYY(a.from_date),
+            ToDate: toDDMMYYYY(a.to_date),
+            Page: a.page,
+            Page_size: a.page_size,
+            ...(TERMINAL && { LimitForTerminal: Number(TERMINAL) }),
+            ...(a.extra || {}),
+          },
+          { auth: "password" }
         )
       )
   );
 
   server.tool(
     "get_transaction",
-    "Get one transaction by its CardCom transaction id (Transactions/GetTransactionInfoById).",
-    { transaction_id: z.number().int() },
+    "Get one transaction by its CardCom internal deal number (Transactions/GetTransactionInfoById).",
+    { transaction_id: z.number().int().describe("CardCom InternalDealNumber (the transaction id)") },
     async ({ transaction_id }) =>
-      result(await cardcom("Transactions/GetTransactionInfoById", { TransactionId: transaction_id }, { withPassword: true }))
+      result(
+        await cardcom("Transactions/GetTransactionInfoById", { InternalDealNumber: transaction_id }, { auth: "user" })
+      )
   );
 
   server.tool(
@@ -143,8 +187,8 @@ function buildServer() {
       result(
         await cardcom(
           "Documents/CreateDocument",
-          { DocumentTypeToCreate: a.document_type, Document: a.document, ...(a.extra || {}) },
-          { withPassword: true }
+          { Document: { ...a.document, DocumentTypeToCreate: a.document_type }, ...(a.extra || {}) },
+          { auth: "password" }
         )
       )
   );
@@ -162,7 +206,7 @@ function buildServer() {
         await cardcom(
           "Transactions/RefundByTransactionId",
           { TransactionId: a.transaction_id, ...(a.partial_amount && { PartialSum: a.partial_amount }) },
-          { withPassword: true }
+          { auth: "password" }
         )
       )
   );
@@ -174,10 +218,16 @@ function buildServer() {
     {
       endpoint: z.string().describe("e.g. 'Documents/GetReport'"),
       body: z.record(z.any()).default({}),
-      with_password: z.boolean().default(true),
+      auth: z
+        .enum(["lp", "password", "user", "all"])
+        .default("password")
+        .describe(
+          "Which credential fields this endpoint expects: lp = TerminalNumber+ApiName, password = ApiName+ApiPassword, " +
+            "user = TerminalNumber+UserName+UserPassword, all = TerminalNumber+ApiName+ApiPassword"
+        ),
       money_moving: z.boolean().default(false).describe("true if this call charges, cancels or refunds money (requires user approval)"),
     },
-    async (a) => result(await cardcom(a.endpoint, a.body, { withPassword: a.with_password }))
+    async (a) => result(await cardcom(a.endpoint, a.body, { auth: a.auth }))
   );
 
   return server;
@@ -187,6 +237,13 @@ const app = express();
 app.use(express.json({ limit: "1mb" }));
 
 app.get("/", (_req, res) => res.send("ok"));
+
+// Default WebHookUrl for payment pages: CardCom requires one. Just acknowledge;
+// payment status is read with get_payment_page_result.
+app.post("/webhook", (req, res) => {
+  console.log("cardcom webhook", JSON.stringify({ LowProfileId: req.body?.LowProfileId, ResponseCode: req.body?.ResponseCode }));
+  res.send("ok");
+});
 
 // Stateless Streamable HTTP: a fresh server+transport per request.
 app.all(`/mcp/${SECRET}`, async (req, res) => {
