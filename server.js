@@ -140,12 +140,14 @@ function buildServer() {
 
   server.tool(
     "list_transactions",
-    "List transactions in a date range (Transactions/ListTransactions).",
+    "List transactions in a date range (Transactions/ListTransactions). By default returns ALL terminals in the company " +
+      "(the account has several terminals); pass `terminal` to limit to one. If the result has as many rows as page_size, fetch the next page.",
     {
+      terminal: z.number().int().optional().describe("Limit to one terminal number. Omit for all terminals."),
       from_date: z.string().describe("Start date, e.g. 2026-11-01"),
       to_date: z.string().describe("End date, e.g. 2026-11-30"),
       page: z.number().int().min(1).default(1),
-      page_size: z.number().int().min(10).max(2000).default(100),
+      page_size: z.number().int().min(10).max(2000).default(1000),
       extra: z.record(z.any()).optional().describe("Other ListTransactions fields, e.g. { TranStatus: ... }"),
     },
     async (a) =>
@@ -157,7 +159,7 @@ function buildServer() {
             ToDate: toDDMMYYYY(a.to_date),
             Page: a.page,
             Page_size: a.page_size,
-            ...(TERMINAL && { LimitForTerminal: Number(TERMINAL) }),
+            ...(a.terminal && { LimitForTerminal: a.terminal }),
             ...(a.extra || {}),
           },
           { auth: "password" }
@@ -168,10 +170,17 @@ function buildServer() {
   server.tool(
     "get_transaction",
     "Get one transaction by its CardCom internal deal number (Transactions/GetTransactionInfoById).",
-    { transaction_id: z.number().int().describe("CardCom InternalDealNumber (the transaction id)") },
-    async ({ transaction_id }) =>
+    {
+      transaction_id: z.number().int().describe("CardCom InternalDealNumber (the transaction id)"),
+      terminal: z.number().int().optional().describe("Terminal the transaction belongs to (TerminalNumber from list_transactions)"),
+    },
+    async ({ transaction_id, terminal }) =>
       result(
-        await cardcom("Transactions/GetTransactionInfoById", { InternalDealNumber: transaction_id }, { auth: "user" })
+        await cardcom(
+          "Transactions/GetTransactionInfoById",
+          { InternalDealNumber: transaction_id, ...(terminal && { TerminalNumber: terminal }) },
+          { auth: "user" }
+        )
       )
   );
 
