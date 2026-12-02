@@ -2,6 +2,7 @@
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { z } from "zod";
 import { registerLegacyTools } from "./legacy-tools.js";
+import { summarizeEngagement } from "./engagement.js";
 
 const id = z.union([z.number().int(), z.string().regex(/^\d+$/)]).describe("Numeric ID");
 const listId = id.describe("List ID (from list_lists)");
@@ -81,6 +82,19 @@ export function buildServer(client, { readOnly = false, legacy } = {}) {
     const r = await client.getListSubscribers(list_id);
     const data = Array.isArray(r?.data) ? r.data : [];
     return { total: r?.total ?? data.length, offset, returned: Math.min(limit, Math.max(0, data.length - offset)), data: data.slice(offset, offset + limit) };
+  });
+
+  tool("list_engagement", {
+    title: "List engagement summary",
+    description: "Counts only, no personal data: active / unsubscribed / blocked / never opened, last-open by month, and for each given send time how many subscribers opened something at or after it (lower bound for who opened that send). Computed on the server from the list's subscribers, so it works for lists with thousands of subscribers. Use it to estimate opens per email until per-message statistics are available.",
+    inputSchema: {
+      list_id: listId,
+      since: z.array(z.string()).max(30).optional()
+        .describe('Send times as "YYYY-MM-DD" or "YYYY-MM-DD HH:MM", in Rav Messer\'s own time zone (the same one used by last_open)'),
+    },
+  }, async ({ list_id, since = [] }) => {
+    const r = await client.getListSubscribers(list_id);
+    return summarizeEngagement(Array.isArray(r?.data) ? r.data : [], since);
   });
 
   tool("get_list_fields", {

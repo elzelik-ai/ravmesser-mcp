@@ -54,6 +54,17 @@ const call = async (name, args) => {
   return { ...r, text: r.content[0].text };
 };
 
+test("list_engagement summarizes a list without returning subscribers", async () => {
+  const r = await call("list_engagement", { list_id: 7, since: ["2026-11-15 21:22"] });
+  const out = JSON.parse(r.text);
+  assert.equal(out.total, 250);
+  assert.equal(out.never_opened, 250);
+  assert.deepEqual(out.opened_since["2026-11-15 21:22"], { all: 0, reachable: 0 });
+  assert.ok(!("data" in out));
+  const bad = await call("list_engagement", { list_id: 7, since: ["15/11/2026"] });
+  assert.equal(bad.isError, true);
+});
+
 test("rejects bad token", async () => {
   for (const p of ["/mcp/wrong", "/mcp"]) {
     const r = await fetch(base + p, { method: "POST", headers: { "content-type": "application/json" }, body: "{}" });

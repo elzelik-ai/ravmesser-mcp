@@ -7,7 +7,7 @@
 
 | תחום | כלים |
 |---|---|
-| רשימות | `list_lists`, `get_list`, `create_list`, `get_list_subscribers`, `get_list_fields` |
+| רשימות | `list_lists`, `get_list`, `create_list`, `get_list_subscribers`, `get_list_fields`, `list_engagement` (סיכום מעורבות: פתיחות אחרונות, הסרות, חסומים, בלי פרטים אישיים) |
 | נרשמים | `get_subscriber`, `search_subscribers`, `add_subscriber`, `update_subscriber`, `set_list_subscription`, `unsubscribe`, `resubscribe`, `remove_from_list`, `delete_subscriber` |
 | שדות אישיים | `get_personal_fields`, `create_personal_field`, `update_personal_field` |
 | תגיות | `list_tags`, `get_subscriber_tags`, `create_tag`, `remove_tag` |
